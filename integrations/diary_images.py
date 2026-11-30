@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
+from . import toapis
 from .usage import generate
 from ..core.image_retention import ImageRetention
 
@@ -273,6 +274,9 @@ class DiaryImages:
 
     def request(self, prompt, reference=""):
         config = self.config.diary
+        if config.image_reference_protocol == "ToAPIs 异步生图":
+            return toapis.generate(config, prompt, reference, self.request_timeout, self.download_timeout,
+                                   self.config.retention.image_max_mb * 1024 * 1024)
         payload = {"model": config.image_model, "prompt": prompt, "n": 1,}
         size = config.requested_image_size
         if size:
