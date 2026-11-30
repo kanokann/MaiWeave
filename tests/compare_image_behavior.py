@@ -14,7 +14,7 @@ from urllib.request import OpenerDirector
 ROOT, OUTPUT = map(Path, sys.argv[1:])
 os.environ["MAIWEAVE_TEST_ROOT"] = str(ROOT.resolve())
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from offline_chiyoko_images import OfflineImages, guard
+from image_comparison_fixture import OfflineImageFixture, guard
 from maiweave.core.models import ExperienceInput
 from maiweave.integrations.diary_images import DiaryImages
 
@@ -24,8 +24,8 @@ provider_request = DiaryImages.request
 
 
 class Probe(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = OfflineImages.asyncSetUp
-    files = OfflineImages.files
+    asyncSetUp = OfflineImageFixture.asyncSetUp
+    files = OfflineImageFixture.files
 
     async def send(self, text, event=None, session="chat-a"):
         self.p.chat_context.messages[session] = text

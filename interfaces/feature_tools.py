@@ -1,13 +1,11 @@
 """扩展生活能力的自然语言工具。"""
 
 import asyncio
-import re
 
 from maibot_sdk import Tool
 
 from ..core.models import RoutineInput, ChatArrangement
-from ..integrations.chat_context import requested_picture
-from ..integrations.life_images import FINISH_IMAGE, SENT_IMAGE, asks_selfie, deferred_picture, explicit_resend
+from ..integrations.life_images import FINISH_IMAGE, SENT_IMAGE, asks_selfie
 
 
 def parameters(properties, required):
@@ -21,90 +19,64 @@ def parameters(properties, required):
 
 
 class FeatureTools:
-    @Tool("maiweave_show_life", visibility="visible", timeout_ms=50000, description="按本聊天可见经历配图，不是真实拍摄。只在对方明确要图时 send；再拍一张、换姿势或机位都是新图，只有明确要重发原图才 resend。list 只查候选，不启动任务。指代不明先问想看哪张，没有对应经历就说明，不随便配一张。", parameters=parameters({
+    @Tool("maiweave_show_life", visibility="visible", timeout_ms=50000, description="给当前聊天发生活图片。对方明确想看画面（如“我想看看你”）时使用。本轮已有候选就选一个 ID 调 send 一次，需要选图时才调 list。普通接话、询问经过和分享文字话题，按聊天内容回复或等待。", parameters=parameters({
         "action": {"type": "string", "enum": ["list", "send"]},
-        "mode": {"type": "string", "enum": ["fresh", "resend"], "description": "新构图用 fresh；仅在对方明确要求再次发送同一张图时用 resend。"},
-        "experience_id": {"type": "string", "description": "与用户所指画面对应的可见经历编号"},
-        "framing": {"type": "string", "maxLength": 300, "description": "这一次的主体、姿势、机位及明确的穿着；未知细节不要当作经历事实"},
+        "experience_id": {"type": "string", "description": "要展示的生活经历编号"},
+        "framing": {"type": "string", "maxLength": 300, "description": "当前用户希望展示的画面，如单手持机自拍、物件特写、麦麦做饭的样子；沿用当前请求，并填写本轮已明确的麦麦穿着；已有图片继续复用"},
     }, ["action"]))
-    async def show_life(self, action: str, experience_id: str = "", framing: str = "", mode: str = "fresh", **kwargs):
+    async def show_life(self, action: str, experience_id: str = "", framing: str = "", **kwargs):
         self.require_life()
         session = kwargs["stream_id"]
         request_id, request_text = self.life_images.group_photo_requests.get(session, ("", ""))
-        requested_at = self.now()
-        chat = self.chat_context
-        incoming = request_text or chat.messages.get(session, "").strip()
-        if mode not in {"fresh", "resend"} or action not in {"list", "send"}:
-            raise ValueError("请选择查询或发送，以及有效的发图模式")
-        # 只按来信确认重发，工具参数和描述旧图的 framing 都不是授权。
-        original_requested = explicit_resend(incoming)
-        state = {}
-        chat.image_tool_state[session] = state
-        def report(status, instruction):
-            state.update(status=status, instruction=instruction)
-            return dict(state)
-
-        if mode == "resend" and not original_requested and not requested_picture(incoming):
-            return report("待澄清", "对方未明确要求重发原图，先问清对象；没有发图。")
-        mode = "resend" if original_requested else "fresh"
-        if deferred_picture(incoming) or session in chat.proactive_turns:
-            return report("未启动", "本轮没有立即发图的请求，不生成也不重发。")
-        recent = self.living.receipts.context(session, self.now())
-        shared_id = next((r["experience_id"] for r in recent if r.get("experience_id")), "")
-        query = (incoming + " " + framing).strip()
-        items = self.life_images.candidates(session, query, shared_id, mode=mode, request=incoming, now=self.now())
         if action == "list":
-            if request_id and asks_selfie(incoming):
+            recent = self.living.receipts.context(session, self.now())
+            shared_id = next((r["experience_id"] for r in recent if r["experience_id"]), "")
+            request = request_text or self.chat_context.messages.get(session, "") or framing
+            if request_id and asks_selfie(request):
                 if self.config.diary.image_service_enabled:
                     event = self.life_images.selfie_subject(session, self.now())
                     items = [{"id": event["id"], "summary": event["summary"], "has_image": False, "sent_in_this_chat": False,
                               "action_hint": "按此刻的地点和时间生成自拍"}]
                 else:
                     items = []
+            else:
+                items = self.life_images.candidates(session, framing or request, shared_id, request=request, now=self.now())
             pending = self.life_images.list_receipts.get(session)
             if pending and pending[1] is None:
                 self.life_images.list_receipts[session] = (pending[0], tuple(row["id"] for row in items))
-            note = ("只查到候选，未生成或发送。明确要图且有对应经历才调 send，不确定对象先问想看哪张。" if items else
-                    "没有可用的对应图片或经历，未生成或发送。说明缺少什么，或问清对象，不要报告生图失败。")
-            return {**report("仅查询", note), "mode": mode, "items": items,
+            return {"instruction": "本轮选图候选已列出，直接复用。对方明确要图且有对应经历时，用其 ID 调 send 一次；可生成表示现场生图，成品须有已完成的经历依据；同样符合话题时优先选当前聊天没发过的经历。普通聊天、讲述细节或没有合适画面时，用 reply 接话或 wait 结束。",
                     "enabled": self.config.diary.chat_images_enabled and (self.config.diary.image_service_enabled or bool(items)),
-                    "generation_enabled": self.config.diary.image_service_enabled}
+                    "generation_enabled": self.config.diary.image_service_enabled, "items": items}
+        if action != "send":
+            raise ValueError("请选择查询或发送图片")
+        event = self.engine.owned("experience", experience_id, session)
         if not self.config.diary.chat_images_enabled:
-            return report("未启动", "聊天图片已关闭，没有发图。")
-        if not experience_id:
-            return report("待澄清", "没有指明要看哪段经历，先问对方想看什么。")
-        self.engine.owned("experience", experience_id, session)
-        if mode == "fresh" and not self.config.diary.image_service_enabled:
-            return report("未启动", "新图生成服务已关闭，本次没有出图；不能用旧图代替。")
-        if (session, experience_id) in self.life_images.pending_requests:
-            return report("正在生成，请稍等", FINISH_IMAGE)
-        if mode == "resend" and not any(row["id"] == experience_id for row in items):
-            return report("未启动", "未找到与此请求对应的可见经历或可重发原图。先核对对象，不编造现场或报告失败。")
-
+            raise ValueError("聊天图片已关闭")
+        row = self.store.find("experience_image", experience_id) or {}
+        key = (session, experience_id)
+        if key in self.life_images.pending_requests:
+            return {"status": "正在生成，请稍等", "instruction": FINISH_IMAGE}
+        if self.life_images.reusable(event, row):
+            result = await self.life_images.send(experience_id, session, self.now(), request_id=request_id)
+            return {**result, "instruction": SENT_IMAGE}
+        if not self.config.diary.image_service_enabled:
+            raise ValueError("图片生成服务已关闭")
         done = asyncio.Event()
-        pending = "本次发图请求已受理，尚无送达回执。只等图用 wait；另有话题可 reply 并设 after_reply=stop。"
-        report("进行中", pending)
-        async def deliver():
+        delivery = {}
+        async def generate_and_send():
             try:
-                result = await self.life_images.requested(experience_id, session, requested_at, framing=query[:300], mode=mode, request_id=request_id)
-                if result.get("status") == "已发送" and result.get("message_id"):
-                    state.update(result, instruction=SENT_IMAGE)
-                else:
-                    report("待核对", "未取得本次送达回执，不说已发，也不推断失败。")
-            except ValueError as error:
-                report("未送达", str(error))
-                raise
-            except Exception:
-                report("失败", "本次发图操作确实失败，后台会按错误处理，不要重复报错。")
-                raise
+                delivery.update(await self.life_images.requested(experience_id, session, self.now(), framing=framing or request_text, request_id=request_id))
             finally:
                 done.set()
-        job = self.start_job("重发本聊天的原图" if mode == "resend" else "生成新图并发送到当前聊天", deliver())
+        job = self.start_job("生成生活图片，完成后发送到当前聊天", generate_and_send())
+        self.life_images.pending_requests.add(key)
         try:
             await asyncio.wait_for(done.wait(), self.life_images.short_wait)
         except TimeoutError:
-            pass
-        return {**job, **state, "mode": mode}
+            return {**job, "instruction": FINISH_IMAGE}
+        if delivery:
+            return {**job, **delivery, "instruction": SENT_IMAGE}
+        return {**job, "status": "失败", "instruction": "本次发图已结束，失败提示已由发图流程处理。本轮用 wait 结束。"}
 
     @Tool("maiweave_chat_arrangement", description="保存聊天中已确定的角色本人临时安排，如调休、请假。填写适用时间、原话依据，调休blocked_kinds填work；更新同一事项传record_id，取消限制时填空blocked_kinds。cancel_plan_ids用于取消已有日程；plan_updates按plan_id和patch改期，沿用日程与出行逻辑。用户自己的作息使用maiweave_person_state。成功后再向用户确认安排。", parameters=parameters({"arrangement": ChatArrangement.model_json_schema()}, ["arrangement"]))
     async def chat_arrangement(self, arrangement: dict, **kwargs):

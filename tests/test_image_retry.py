@@ -68,16 +68,16 @@ async def test_retry_failure_reports_once_and_keeps_busy(plugin,monkeypatch,retr
     await p.show_life('send',event['id'],stream_id='chat-a')
     while request.call_count==0:await asyncio.sleep(0)
     await asyncio.sleep(0.01)
-    row=next(r for r in p.store.all('experience_image') if r.get('experience_id') == event['id'])
+    row=p.store.get('experience_image',event['id'])
     assert row['image_status']=='生成中' and '重试' in row['image_progress']
     repeated=await p.show_life('send',event['id'],stream_id='chat-a')
     assert repeated['status']=='正在生成，请稍等'
-    with pytest.raises(ValueError):images.remove('experience_image',row['id'])
+    with pytest.raises(ValueError):images.remove('experience_image',event['id'])
     await asyncio.gather(*list(p.jobs))
     assert request.call_count==retries+1
     p.ctx.send.text.assert_awaited_once()
     p.ctx.send.image.assert_not_awaited()
-    assert p.store.get('experience_image',row['id'])['image_status']=='生成失败'
+    assert p.store.get('experience_image',event['id'])['image_status']=='生成失败'
 
 
 async def test_reference_and_prompt_are_reused_on_retry(plugin,monkeypatch):

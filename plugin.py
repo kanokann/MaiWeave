@@ -21,7 +21,7 @@ from .integrations.memory import NativeMemory
 from .integrations.life_images import LifeImages, asks_progress, asks_selfie, deferred_picture, incoming_photo_message, photo_turn, current_image_candidates, distinct_image_calls
 from .core.models import ExperienceInput, GoalInput, PlanInput, PlanPatch, RelationshipChange
 from .core.store import Store
-from .integrations.chat_context import ChatContext, discovered_tools, unstarted_image_claim, without_sleep_tail
+from .integrations.chat_context import ChatContext, discovered_tools, without_sleep_tail
 from .integrations.chat_schedule import ChatSchedule
 from .core.retention import Retention
 from .integrations.share_receipts import planner_task, output_summary
@@ -449,25 +449,16 @@ class MaiWeavePlugin(WebUI, FeatureTools, MaiBotPlugin):
             if "tool_definitions" in kwargs:
                 kwargs["tool_definitions"] = self.life_images.tool_definitions(kwargs["tool_definitions"], session, kwargs["items"])
             return {"action": "continue", "modified_kwargs": kwargs}
-        is_sent_image = lambda mid: self.life_images.sent_image(session, mid)
-        # 宿主有时把刚送达的图片回显成来信。它可以留在聊天历史，但不能成为新的要图请求。
-        photo_items = list(kwargs["items"])
-        for i in range(len(photo_items) - 1, -1, -1):
-            mid, _ = incoming_photo_message([photo_items[i]])
-            if mid:
-                if not is_sent_image(mid):
-                    break
-                photo_items.pop(i)
         await self.chat_context.identify(session)
         group = self.chat_context.kinds.get(session) == "group"
-        turn = photo_turn(photo_items, group)
+        turn = photo_turn(kwargs["items"], group)
         if group and turn[2]:
             self.life_images.group_photo_requests[session] = turn[2:]
         else:
             self.life_images.group_photo_requests.pop(session, None)
         if "tool_definitions" in kwargs:
             kwargs["tool_definitions"] = discovered_tools(kwargs["items"], kwargs["tool_definitions"], self.searchable_tools)
-            kwargs["tool_definitions"] = self.life_images.tool_definitions(kwargs["tool_definitions"], session, photo_items, turn)
+            kwargs["tool_definitions"] = self.life_images.tool_definitions(kwargs["tool_definitions"], session, kwargs["items"], turn)
         task = planner_task(kwargs["items"])
         if task:
             self.chat_context.proactive_turns.add(session)
@@ -530,15 +521,10 @@ class MaiWeavePlugin(WebUI, FeatureTools, MaiBotPlugin):
         wake_user = self.chat_context.wake_candidates.pop(session, None)
         if wake_user is not None and self.chat_context.kinds.get(session) == "private":
             self.living.wake_for_private_turn(session, self.now(), wake_user)
-        message_id, photo_text = incoming_photo_message(photo_items)
-        if message_id and not task:
-            # 只从当前消息读授权；上一条“重发”也可能只是新来信“不要重发”中的子串。
-            text = photo_text
-            self.chat_context.messages[session] = text
-        if self.chat_context.image_turn_ids.get(session) != message_id or task:
-            self.chat_context.image_tool_state.pop(session, None)
-        self.chat_context.image_turn_ids[session] = message_id
         self.chat_context.topics[session] = text
+        message_id, photo_text = incoming_photo_message(kwargs["items"])
+        if text and text in photo_text:
+            photo_text = text
         if task or not message_id:
             self.life_images.turn_notes.pop(session, None)
         elif (self.config.diary.chat_images_enabled and self.chat_context.kinds.get(session) != "group"
@@ -547,7 +533,7 @@ class MaiWeavePlugin(WebUI, FeatureTools, MaiBotPlugin):
             pending = self.life_images.pending_requests
             if (not mode and asks_progress(photo_text) and asks_progress(photo_text, standalone=True)
                     and any(stream == session for stream, _ in pending)):
-                note = "这边还有发图任务在处理，暂时没有送达回执。"
+                note = "还在出图，好了发你。"
                 self.life_images.turn_notes[session] = (message_id, photo_text, note, "进度")
                 delivery = await self.ctx.send.text(note, session, return_details=True,
                     storage_message=True, sync_to_maisaka_history=True)
@@ -649,24 +635,12 @@ class MaiWeavePlugin(WebUI, FeatureTools, MaiBotPlugin):
             topic = incoming.strip()[:120]
             closing = f"\n本轮接话：对方说「{topic}」。直接给对方想要的答案，说完就收住。"
             kwargs["reply_tool_args"] = {**kwargs.get("reply_tool_args", {}), "maiweave_topic_reply": topic}
-        if self.chat_context.unstarted_picture_reply(session):
-            kwargs["reply_tool_args"] = {**kwargs.get("reply_tool_args", {}), "maiweave_image_turn": [
-                session, self.chat_context.image_turn_ids.get(session), incoming]}
         kwargs["extra_prompt"] += self.chat_context.build(session, book_id, text, "回复", closing=closing)
         return {"action": "continue", "modified_kwargs": kwargs}
 
     @HookHandler("maisaka.replyer.after_response")
     async def trim_sleep_signoff(self, response: str, reply_tool_args: dict, **kwargs):
-        """核对图片话术；普通私聊去掉额外的催睡尾句。"""
-        image_turn = reply_tool_args.get("maiweave_image_turn")
-        if image_turn and unstarted_image_claim(response):
-            session, message_id, incoming = image_turn
-            if (message_id == self.chat_context.image_turn_ids.get(session)
-                    and incoming == self.chat_context.messages.get(session)):
-                # 生成文本期间任务可能已经完成。只纠正仍然未启动的这次请求。
-                honest = self.chat_context.unstarted_picture_reply(session)
-                if honest:
-                    return {"action": "continue", "modified_kwargs": {**kwargs, "reply_tool_args": reply_tool_args, "response": honest}}
+        """普通私聊保留话题正文，去掉模型额外补上的催睡尾句。"""
         topic = reply_tool_args.get("maiweave_topic_reply")
         if topic:
             body = without_sleep_tail(response)
@@ -932,9 +906,7 @@ class MaiWeavePlugin(WebUI, FeatureTools, MaiBotPlugin):
                         return {"action": "abort"}
                 elif not handled_wake and text and self.config.life.private_wake_probability and self.living.quiet_sleep(now):
                     self.chat_context.wake_candidates[session] = self.chat_context.speakers[session]
-            self.chat_context.image_tool_state.pop(session, None)
-            self.chat_context.image_turn_ids.pop(session, None)
-            self.chat_context.messages[session] = text
+            self.chat_context.messages[session] = message.get("processed_plain_text") or ""
             return {"action": "continue"}
         # 接收 Hook 早于会话创建；先打开原生会话，首次使用指令也能收到回复。
         info = message["message_info"]

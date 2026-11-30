@@ -76,7 +76,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt 'maibot-plugin-sdk==2.23.0' 'pytest>=8,<9' 'pytest-asyncio>=0.24,<1.2'
-      - run: python -I -B tests/offline_chiyoko_images.py
       - run: python -m pytest -q tests/test_toapis.py tests/test_image_protocols.py tests/test_diary_images.py tests/test_life_images.py tests/test_image_character.py tests/test_image_retry.py
 
   compare:

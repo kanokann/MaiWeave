@@ -294,7 +294,7 @@ class Retention:
                             days=0, limit=cfg.history_count, protected=0, remove=removed_evidence))
         removed_names = {path.name for path in removed_images}
         image_rows = store.all("experience_image")
-        delete["experience_image"] = {r["id"] for r in image_rows if r.get("experience_id", r["id"]) not in kept_event_ids
+        delete["experience_image"] = {r["id"] for r in image_rows if r["id"] not in kept_event_ids
                                       and r.get("image_status") != "生成中"
                                       and (not r.get("image_file") or Path(r["image_file"]).name in removed_names)}
         summary.append(dict(category="experience_image", label="失去关联的经历配图", total=len(image_rows), days=0, limit=0,

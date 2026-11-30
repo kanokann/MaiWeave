@@ -167,10 +167,7 @@ async def test_same_picture_reaches_chat_once(plugin, monkeypatch, mode, first):
     assert len(p.store.all("image_delivery")) == p.ctx.send.image.await_count == 1
     assert p.store.get("share_receipt", "share")["image_message_id"] == "image-1"
     assert len(p.living.receipts.sent_times("chat-a", now.tzinfo)) == 1
-    await asyncio.gather(*list(p.jobs))
-    p.chat_context.messages["chat-a"] = "把刚才那张再发一次"
     resent = await p.show_life("send", event["id"], stream_id="chat-a")
-    await asyncio.gather(*list(p.jobs))
     assert "after_reply=stop" in resent["instruction"] and p.ctx.send.image.await_count == 2
 
 
@@ -221,11 +218,10 @@ async def test_send_reuses_image_and_checks_owner(plugin, monkeypatch):
     await p.show_life("send", event["id"], stream_id="chat-a")
     import asyncio
     await asyncio.gather(*list(p.jobs))
-    first = next(p.life_images.delivered_images("chat-a", event["id"]))[1]["image_file"]
-    p.chat_context.messages["chat-a"] = "把刚才那张再发一次"
+    first = p.store.get("experience_image", event["id"])["image_file"]
     p.config.diary.image_service_enabled = False
     await p.show_life("send", event["id"], stream_id="chat-a")
-    assert next(p.life_images.delivered_images("chat-a", event["id"]))[1]["image_file"] == first
+    assert p.store.get("experience_image", event["id"])["image_file"] == first
     assert len([r for r in p.store.all("model_usage") if r["feature"] == "生活图片"]) == 1
     assert p.ctx.send.image.await_count == 2
     assert all(base64.b64decode(call.args[0]) == PNG for call in p.ctx.send.image.await_args_list)
@@ -234,7 +230,8 @@ async def test_send_reuses_image_and_checks_owner(plugin, monkeypatch):
     with pytest.raises(ValueError, match="不属于"):
         await p.show_life("send", event["id"], stream_id="other")
     p.config.diary.chat_images_enabled = False
-    assert (await p.show_life("send", event["id"], stream_id="chat-a"))["status"] == "未启动"
+    with pytest.raises(ValueError, match="关闭"):
+        await p.show_life("send", event["id"], stream_id="chat-a")
 
 
 @pytest.mark.parametrize("mode", ["自然交流", "主动表达"])
@@ -279,7 +276,7 @@ async def test_requested_failure_notifies_original_chat_and_can_retry(plugin, mo
     job = await p.show_life("send", event["id"], stream_id="chat-a")
     await asyncio.gather(*list(p.jobs))
     assert p.store.get("job", job["task_id"])["status"] == "失败"
-    assert next(r for r in p.store.all("experience_image") if r.get("experience_id") == event["id"])["image_status"] == "生成失败"
+    assert p.store.get("experience_image", event["id"])["image_status"] == "生成失败"
     assert p.ctx.send.text.await_args.args[1] == "chat-a"
     assert p.ctx.send.text.await_args.kwargs["storage_message"] is True
     p.ctx.send.image.assert_not_awaited()
@@ -297,13 +294,13 @@ async def test_corrected_experience_regenerates_image(plugin, monkeypatch):
     now, event = setup(p, monkeypatch)
     await p.show_life("send", event["id"], stream_id="chat-a")
     await asyncio.gather(*list(p.jobs))
-    original = next(p.life_images.delivered_images("chat-a", event["id"]))[1]["image_file"]
+    original = p.store.get("experience_image", event["id"])["image_file"]
     p.engine.revise_experience(event["id"], {"外形": "心形"}, "折好一个心形书签", "更正折纸形状", "chat-a", now)
     p.ctx.llm.generate.return_value = {"success": True, "response": json.dumps({"content": "心形书签", "image_prompt": "木桌上的心形书签"})}
     result = await p.show_life("send", event["id"], stream_id="chat-a")
     await asyncio.gather(*list(p.jobs))
     assert "task_id" in result
-    row = next(p.life_images.delivered_images("chat-a", event["id"]))[1]
+    row = p.store.get("experience_image", event["id"])
     assert row["image_file"] != original
     assert "心形" in row["content"] and "心形" in row["image_prompt"]
 
@@ -319,7 +316,7 @@ async def test_image_tool_follows_switches_and_chat_ownership(plugin, monkeypatc
     original = copy.deepcopy(tools)
 
     async def definitions(session="chat-a"):
-        result = await p.planner_context(session_id=session, items=[{"item_type":"UserMessageItem","parts":[{"type":"text","text":'<message >把书签那张图再发一次'}]}] if not p.config.diary.image_service_enabled else [], tool_definitions=tools)
+        result = await p.planner_context(session_id=session, items=[], tool_definitions=tools)
         return result["modified_kwargs"]["tool_definitions"]
 
     assert len(await definitions()) == 2
@@ -330,7 +327,6 @@ async def test_image_tool_follows_switches_and_chat_ownership(plugin, monkeypatc
     await p.life_images.send(event["id"], "chat-a", now)
     p.config.diary.image_service_enabled = False
     p.ctx.llm.generate.reset_mock()
-    p.chat_context.messages["chat-a"] = "把书签那张图再发一次"
     available = await definitions()
     assert "已有" in available[0]["function"]["description"]
     assert "生成" not in available[0]["function"]["description"]
@@ -341,7 +337,8 @@ async def test_image_tool_follows_switches_and_chat_ownership(plugin, monkeypatc
     p.config.diary.chat_images_enabled = False
     assert len(await definitions()) == 1
     assert (await p.show_life("list", stream_id="chat-a"))["enabled"] is False
-    assert (await p.show_life("send", event["id"], stream_id="chat-a"))["status"] == "未启动"
+    with pytest.raises(ValueError, match="聊天图片已关闭"):
+        await p.show_life("send", event["id"], stream_id="chat-a")
     p.config.diary.chat_images_enabled = True
     p.config.life.enabled = False
     assert len(await definitions()) == 1
@@ -357,12 +354,11 @@ async def test_service_off_lists_existing_images_before_recent_limit(plugin, mon
         p.engine.record_experience(ExperienceInput(summary=f"新的生活片刻{index}", source="simulated",
             occurred_at=(now + timedelta(minutes=index + 1)).isoformat(), evidence="生活记录"), "chat-a", now + timedelta(minutes=index + 1))
     p.config.diary.image_service_enabled = False
-    assert [row["id"] for row in p.life_images.candidates("chat-a", mode="resend")] == [event["id"]]
+    assert [row["id"] for row in p.life_images.candidates("chat-a")] == [event["id"]]
     event["summary"] = "修改后的书签"
     with p.store.db:
         p.store.put("experience", event)
     assert p.life_images.candidates("chat-a") == []
-    assert p.life_images.candidates("chat-a", mode="resend")[0]["id"] == event["id"]
 
 
 async def test_successful_list_offers_only_send_until_next_message(plugin, monkeypatch):
@@ -398,7 +394,7 @@ async def test_old_photo_requires_a_matching_request_and_candidate(plugin, monke
     await asyncio.gather(*list(p.jobs))
     delivery = p.store.all("image_delivery")[-1]
     assert delivery["experience_id"] != old["id"] and delivery["request_message_id"] == "new-photo"
-    assert "历史已发配图" in p.chat_context.build("chat-a", text="这张图呢")
+    assert "已展示图片" in p.chat_context.build("chat-a")
 
 async def test_finished_dish_before_recent_unrelated_events(plugin, monkeypatch):
     p = plugin
@@ -464,7 +460,7 @@ async def test_reconstruct_finished_shift_once(plugin, monkeypatch):
     for _ in range(3):
         items = [{"item_type":"UserMessageItem", "parts":[{"type":"text","text":'<message msg_id="qa-one">'+text}]}]
         result = await p.planner_context(session_id="chat-a",items=items,tool_definitions=[])
-        assert ("已接单" if _ == 0 else "已实际送达") in str(result)
+        assert "已接单" in str(result)
         await asyncio.gather(*list(p.jobs))
     p.ctx.send.image.assert_awaited_once()
     assert "生成于" in images.history_request("chat-a", "这张是昨天上午拍的吗", now)[1]
