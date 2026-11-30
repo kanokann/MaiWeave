@@ -20,6 +20,8 @@ jobs:
       pull-requests: write
     outputs:
       pr: ${{ steps.release.outputs.pr }}
+      official: ${{ steps.release.outputs.official }}
+      baseline: ${{ steps.release.outputs.baseline }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +39,8 @@ jobs:
           git check-ref-format "refs/tags/$tag"
           git fetch --no-tags "https://github.com/$upstream.git" "refs/tags/$tag"
           sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          echo "official=$sha" >> "$GITHUB_OUTPUT"
+          echo "baseline=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if git merge-base --is-ancestor "$sha" HEAD; then
             echo "当前分支已包含官方 $tag（$sha）。" >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -44,6 +48,9 @@ jobs:
           branch="sync/upstream-$sha"
           existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state all --json url --jq '.[0].url // empty')
           if [[ -n "$existing" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$(gh pr view "$existing" --json state --jq .state)" == OPEN ]]; then
+              echo "pr=${existing##*/}" >> "$GITHUB_OUTPUT"
+            fi
             echo "此版本已有同步 PR：$existing" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -71,3 +78,70 @@ jobs:
       - run: python -m pip install -r requirements.txt 'maibot-plugin-sdk==2.23.0' 'pytest>=8,<9' 'pytest-asyncio>=0.24,<1.2'
       - run: python -I -B tests/offline_chiyoko_images.py
       - run: python -m pytest -q tests/test_toapis.py tests/test_image_protocols.py tests/test_diary_images.py tests/test_life_images.py tests/test_image_character.py tests/test_image_retry.py
+
+  compare:
+    needs: sync
+    if: needs.sync.outputs.pr != '' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.report.outputs.body }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.baseline }}
+          path: fork
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ilworkcn/MaiWeave
+          ref: ${{ needs.sync.outputs.official }}
+          path: official
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 用同一套离线输入分别运行官方版和定制版
+        run: |
+          for edition in official fork; do
+            python -m venv "$RUNNER_TEMP/$edition"
+            py="$RUNNER_TEMP/$edition/bin/python"
+            if ! "$py" -m pip install -r "$edition/requirements.txt" ||
+               ! "$py" -I -B fork/tests/compare_image_behavior.py "$PWD/$edition" "$RUNNER_TEMP/$edition.json"; then
+              echo '{"整套观测":{"error":"依赖安装或测试启动失败，请查本次运行日志"}}' > "$RUNNER_TEMP/$edition.json"
+            fi
+          done
+      - name: 对照结果
+        id: report
+        env:
+          OFFICIAL: ${{ needs.sync.outputs.official }}
+          BASELINE: ${{ needs.sync.outputs.baseline }}
+        run: |
+          report="$RUNNER_TEMP/comparison.md"
+          python fork/tests/render_image_comparison.py "$RUNNER_TEMP/official.json" "$RUNNER_TEMP/fork.json" "$report"
+          printf '\n[官方源码](https://github.com/ilworkcn/MaiWeave/tree/%s) · [定制源码](https://github.com/%s/tree/%s)\n' "$OFFICIAL" "$GITHUB_REPOSITORY" "$BASELINE" >> "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          delimiter=$(cat /proc/sys/kernel/random/uuid)
+          { echo "body<<$delimiter"; cat "$report"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+
+  publish-comparison:
+    needs: [sync, compare]
+    if: needs.sync.outputs.pr != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 将行为对照放入同步 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.sync.outputs.pr }}
+          REPORT: ${{ needs.compare.outputs.report }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+          id=$(gh api --paginate "$endpoint" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- maiweave-upstream-comparison -->"))) | .id' | head -n1)
+          if [[ -n "$id" ]]; then
+            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$REPORT"
+          else
+            gh api --silent -X POST "$endpoint" -f body="$REPORT"
+          fi

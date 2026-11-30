@@ -13,7 +13,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("MAIWEAVE_TEST_ROOT", Path(__file__).resolve().parents[1]))
 
 def guard(event, args):
     if event == 'socket.connect' and sys._getframe(1).f_code.co_name == '_fallback_socketpair' and args[1][0] in ('127.0.0.1', '::1'):
