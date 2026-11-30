@@ -48,9 +48,9 @@ jobs:
             exit 0
           fi
           git push origin "$sha:refs/heads/$branch"
-          printf '官方版本：%s\n\n提交：%s\n\n请检查合并结果及离线测试后决定是否合并。\n\n本次检查：https://github.com/%s/actions/runs/%s\n' \
+          printf '官方版本：%s\n\n提交：%s\n\n请检查合并结果及离线测试。确认更新时选择 Create a merge commit，以保留上游版本历史。\n\n本次检查：https://github.com/%s/actions/runs/%s\n' \
             "$tag" "$sha" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/sync-pr.md"
-          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "同步官方麦织 $tag" --body-file "$RUNNER_TEMP/sync-pr.md")
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --reviewer "$GITHUB_REPOSITORY_OWNER" --title "同步官方麦织 $tag" --body-file "$RUNNER_TEMP/sync-pr.md")
           echo "pr=${url##*/}" >> "$GITHUB_OUTPUT"
           echo "已创建同步 PR：$url" >> "$GITHUB_STEP_SUMMARY"
 
@@ -70,4 +70,4 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt 'maibot-plugin-sdk==2.23.0' 'pytest>=8,<9' 'pytest-asyncio>=0.24,<1.2'
       - run: python -I -B tests/offline_chiyoko_images.py
-      - run: python -m pytest -q tests/test_toapis.py tests/test_image_protocols.py
+      - run: python -m pytest -q tests/test_toapis.py tests/test_image_protocols.py tests/test_diary_images.py tests/test_life_images.py tests/test_image_character.py tests/test_image_retry.py
