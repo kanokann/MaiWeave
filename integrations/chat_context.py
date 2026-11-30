@@ -7,6 +7,24 @@ from copy import deepcopy
 from ..core.engine import work_now
 
 
+def requested_picture(text):
+    """只匹配明确要图的说法，普通讲述、问进度不据此改写回复。"""
+    from .life_images import asks_progress, asks_selfie, deferred_picture, explicit_resend
+    if deferred_picture(text) or asks_progress(text):
+        return False
+    return bool(asks_selfie(text) or explicit_resend(text) or re.search(
+        r"再拍(?:一|1)?张|换.{0,4}(?:姿势|机位|角度)|(?:给我|帮我|请|想看|看看).{0,12}(?:照片|自拍|配图|图片|拍一张|画一张)|"
+        r"(?:拍|画|来|配|生成)(?:一|1)?张.{0,10}(?:图|照|看看)|(?:发|来)(?:一|1)?张(?:图|照)", text))
+
+
+def unstarted_image_claim(text):
+    """识别对未启动任务的具体进度、失败或投递断言。"""
+    return bool(re.search(r"(?:还|刚|正|已经|正在|我在)在?(?:画图|出图|生成图|画着|画呢)|正在(?:画|拍|生成)|"
+                          r"(?:没|未)(?:有|能)?(?:画好|拍好|出好|出合适的|出图|生成好|画出来|拍出来|发出来)|"
+                          r"(?:画|拍|生成|出图|发送)(?:失败|不出来|坏了)|(?:已经|刚刚|刚才|刚|已)发(?:了|给|出|到|过|送)|"
+                          r"(?:图片|照片|图)发(?:了|过去了|给你了)|发给你了|发过去了|^已发[。！!\s]*$", text))
+
+
 def without_sleep_tail(text):
     """普通话题答完后，识别另起一句的催睡或追问睡意。"""
     boundary = r"(?:^|(?<=[。，！？、,.!?；;|\s]))"
@@ -114,10 +132,33 @@ class ChatContext:
         self.kinds = {}
         self.topics = {}
         self.messages = {}
+        self.image_tool_state = {}  # 本轮操作的真实结果；新来信替换后，旧任务只更新自己的回执。
+        self.image_turn_ids = {}
         self.proactive_turns = set()
         self.speakers = {}
         self.wake_candidates = {}
         self.recent = deque(maxlen=10)
+
+    def unstarted_picture_reply(self, session):
+        """只为已知本轮没有出图的明确请求兜底；不覆盖后台任务及其最终回执。"""
+        incoming = self.messages.get(session, "").strip()
+        if session in self.proactive_turns or not requested_picture(incoming):
+            return ""
+        images = self.plugin.life_images
+        if any(stream == session for stream, _ in images.pending_requests):
+            return ""
+        state = self.image_tool_state.get(session, {})
+        if state and state.get("status") not in {"仅查询", "未启动", "待澄清"}:
+            return ""
+        note = images.turn_notes.get(session)
+        if note and note[0] == self.image_turn_ids.get(session) and note[1].strip() == incoming:
+            if note[3] not in {"查询", "澄清"} or self.plugin.store.find("job", f"配图:{session}:{note[0]}"):
+                return ""
+        if not self.plugin.config.diary.chat_images_enabled:
+            return "聊天配图现在关着，这次没有发图。"
+        if state.get("status") == "待澄清" or note and note[3] == "澄清":
+            return "你想看的是哪张图，或者哪段经历的画面？"
+        return "这次还没发图。" if state.get("status") != "仅查询" else "我只查了下可用的配图素材，这次还没发图。"
 
     async def identify(self, session):
         if session not in self.kinds:
@@ -143,21 +184,25 @@ class ChatContext:
                     "state": {k: state[k] for k in ("location", "energy", "mood")}, "current": current,
                     "sleep_policy": {"sleeping": p.living.sleeping(now), "quiet": p.living.quiet_sleep(now, session), "mode": "按作息生活" if p.config.life.schedule_enabled else "全天候交流",
                                      "awake_until": awake.isoformat() if awake else ""}}
-        from .life_images import asks_progress
-        incoming = self.messages.get(session, text)
+        from .life_images import asks_progress, asks_selfie, explicit_resend
+        incoming = self.messages.get(session, text).strip()
+        image_state = self.image_tool_state.get(session)
         note = p.life_images.turn_notes.get(session)
-        if note and note[1] == incoming:
-            snapshot["本次配图"] = note[2]
-        elif asks_progress(incoming):
-            if any(stream == session for stream, _ in p.life_images.pending_requests):
-                snapshot["本聊天的图片"] = "尚未送达，完成后自动发送。回答催图可说「好了发你」。"
-            else:
-                receipts = [r for r in store.all("image_delivery") if r["session_id"] == session]
-                if receipts:
-                    latest = max(receipts, key=lambda r: r["at"])
-                    snapshot["本聊天的图片"] = latest["status"] + "，时间 " + latest["at"]
-        elif stage == "回复" and any(stream == session for stream, _ in p.life_images.pending_requests):
-            snapshot["接话"] = "之前的配图由后台继续处理。这条回复只聊对方刚说的内容。"
+        pending = any(stream == session for stream, _ in p.life_images.pending_requests)
+        image_topic = bool(asks_selfie(incoming) or explicit_resend(incoming) or asks_progress(incoming)
+                           or re.search(r"图|照片|自拍|再拍|换.{0,5}(?:姿势|机位|角度)", incoming))
+        if session not in self.proactive_turns:
+            if image_state:
+                snapshot["本次配图"] = image_state["status"] + "：" + image_state["instruction"]
+            elif note and note[1].strip() == incoming and note[0] == self.image_turn_ids.get(session):
+                snapshot["本次配图"] = note[2]
+            elif asks_progress(incoming):
+                snapshot["本聊天的图片"] = ("有实际发图任务，尚未送达。" if pending else
+                                          "没有进行中的发图任务；历史图片不是这次请求的送达回执。")
+            elif image_topic:
+                snapshot["本次配图"] = "尚无本轮发图回执。明确要新图才生成，明确要原图才重发。对象不清就先问；没有对应经历就直说。"
+            if image_topic or image_state or "本次配图" in snapshot:
+                snapshot["配图口径"] = "这是按经历生成的配图，不是真实拍摄。查询候选不是出图；按本次状态说话，不虚报进度、失败或送达。"
         bedtime = p.living.bedtime(now)
         if bedtime:
             snapshot["sleep_policy"].update(bedtime=bedtime.isoformat(timespec="minutes"),
@@ -269,8 +314,8 @@ class ChatContext:
             acknowledgement = re.fullmatch(r"(嗯+|哦+|噢+|啊+|这样|原来如此|好[的吧]?|知道了|明白了|收到)[呀啊哦呢啦哇哈]*[\s。！!，,.~～]*", text.strip())
             if not acknowledgement:
                 add("shared_topics", p.living.receipts.context(session, now), True)
-        if p.config.diary.chat_images_enabled:
-            add("已展示图片", [{"描述": r["description"], "发送时间": r["at"]} for r in p.life_images.context(session)], True)
+        if p.config.diary.chat_images_enabled and image_topic and session not in self.proactive_turns:
+            add("历史已发配图（不是本轮回执）", p.life_images.context(session), True)
         if cfg.reading and (reading_topic or mode != "精简"):
             shelf = p.books.context(book_id=book_id)
             if book_id:

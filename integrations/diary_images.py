@@ -57,6 +57,7 @@ class DiaryImages:
 
     def __init__(self, engine, context, config):
         self.engine, self.store, self.ctx, self.config = engine, engine.store, context, config
+        self.version_write_lock = asyncio.Lock()
         saved = self.store.find("image_settings", "character")
         if saved is None:
             saved = {"id": "character", **self.character_settings()}
@@ -104,7 +105,7 @@ class DiaryImages:
         moment = now
         location = ""
         if category == "experience_image":
-            event = self.store.get("experience", row["id"])
+            event = self.store.get("experience", row.get("experience_id", row["id"]))
             moment = self.engine.time(event["occurred_at"])
             request = row.get("image_request", "")
             current_selfie = re.search(r"现在|此刻|这会儿", request) and re.search(r"自拍|看你|本人|对镜", request)
@@ -120,8 +121,14 @@ class DiaryImages:
                            if e.get("plan_id") == event["plan_id"] and e["id"] != event["id"]
                            and self.engine.visible(e, event["session_id"])
                            and self.engine.time(e["occurred_at"]) <= moment}
-                previous = [image for image in self.store.all("experience_image")
-                            if image["id"] in related and image.get("image_file")]
+                if row.get("experience_id"):
+                    # 公开经历也能在不同私聊里被要求拍成不同画面；不要借用别处的穿着和构图。
+                    previous = [image for image in self.store.all("experience_image")
+                                if image.get("experience_id", image["id"]) in related and image.get("image_file")
+                                and image.get("session_id") == row["session_id"]]
+                else:
+                    previous = [image for image in self.store.all("experience_image")
+                                if image["id"] in related and image.get("image_file")]
                 if previous:
                     latest = max(previous, key=lambda image: image["image_at"])
                     parts.append("同一活动已有画面，延续其中的穿着：" + latest["image_prompt"][:600])
@@ -171,6 +178,16 @@ class DiaryImages:
             output = io.BytesIO()
             image.convert("RGB").save(output, format="JPEG", quality=80 if size else 90)
         return base64.b64encode(output.getvalue()).decode()
+
+    def save_version(self, path, data):
+        """用户新图只占剩余空间，不为腾位置删掉原图。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        files = [p for p in path.parent.iterdir() if p.is_file()]
+        cfg = self.config.retention
+        if len(files) >= cfg.image_count or len(data) + sum(p.stat().st_size for p in files) > cfg.image_max_mb * 1024 * 1024:
+            raise ValueError("配图存储已满，保留原图，本次未保存新图")
+        with path.open("xb") as output:
+            output.write(data)
 
     def preview(self, row, size=512):
         return "data:image/jpeg;base64," + self.encoded(row, size) if row.get("image_file") else ""
@@ -410,8 +427,12 @@ class DiaryImages:
             environment = f"本次生成时间：{request_time}。画面光线以场景发生时间为准。\n" + row["image_environment"]
             decide_character = (config.image_character_enabled and category != "image_test"
                                 and (bool(supplied_prompt) or "image_character_visible" not in row))
+            fixed_camera = bool(re.search(r"(?:手机|相机|摄像头).{0,5}(?:架|固定|放|摆)在|架好(?:手机|相机)|(?:三脚|手机|相机)架|固定机位|定时(?:拍|自拍)", row.get("image_request", "")))
             if not prompt or decide_character:
-                instructions = self.instruction() + "正文沿用下面的内容，只补充画面描述：" + row["content"][:4000]
+                instruction = self.instruction()
+                if fixed_camera:
+                    instruction = instruction.replace("自拍时单手持机、另一只手展示物件", "这次按用户指定的固定机位拍摄，人物不拿手机")
+                instructions = instruction + "正文沿用下面的内容，只补充画面描述：" + row["content"][:4000]
                 instructions += "\n环境与穿着参考：" + environment
                 if prompt:
                     instructions += "\n本次画面描述：" + prompt
@@ -431,7 +452,9 @@ class DiaryImages:
             full_prompt = prompt + ("\n" + character if character else "") + "\n画面风格：" + style
             full_prompt += "\n穿着安排：" + CLOTHING_INSTRUCTION + "\n环境与穿着参考：" + environment
             mirror = re.compile(r"对镜|镜前自拍|镜子自拍|镜中自拍")
-            if mirror.search(row.get("image_request", "") + prompt) or (row.get("image_selfie") and mirror.search(style)):
+            if fixed_camera:
+                full_prompt += "\n拍摄构图：使用本次要求的固定机位，按用户指定的设备位置和人物姿势取景；人物不手持拍摄设备。"
+            elif mirror.search(row.get("image_request", "") + prompt) or (row.get("image_selfie") and mirror.search(style)):
                 full_prompt += "\n拍摄构图：对着镜子取景，镜中人物手持手机，手机和倒影一起入镜。"
             elif character_scene and row.get("image_selfie"):
                 full_prompt += "\n拍摄构图：" + SELFIE_COMPOSITION
@@ -472,8 +495,12 @@ class DiaryImages:
                 raise ValueError("图片生成服务返回的内容不是 PNG、JPEG 或 WebP 图片")
             relative = f"diary_images/{category}-{uuid4().hex}.{extension}"
             path = Path(self.ctx.paths.data_dir) / relative
-            await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(path.write_bytes, data)
+            if category == "experience_image" and row.get("experience_id"):
+                async with self.version_write_lock:
+                    await asyncio.to_thread(self.save_version, path, data)
+            else:
+                await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(path.write_bytes, data)
             previous = row.get("image_file")
             if category == "image_test":
                 with Image.open(io.BytesIO(data)) as picture:
@@ -494,7 +521,8 @@ class DiaryImages:
             self.put(category, row)
             usage["seconds"] = round(perf_counter() - started, 3)
             self.put("model_usage", usage)
-        ImageRetention(self.store, self.config, self.ctx.paths.data_dir).clean(now)
+        if category != "experience_image" or not row.get("experience_id"):
+            ImageRetention(self.store, self.config, self.ctx.paths.data_dir).clean(now)
         return self.store.get(category, day)
 
     def remove(self, category, day):
