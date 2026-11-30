@@ -367,7 +367,9 @@ class LifeImages:
         return self.engine.record_experience(ExperienceInput(summary=f"在{location}应邀准备自拍",
             occurred_at=now.isoformat(), source="observed", details=details, evidence="收到当前聊天的自拍请求"), session, now)
 
-    def candidates(self, session, framing="", shared_id="", *, mode="fresh", request="", now=None):
+    def candidates(self, session, framing="", shared_id="", *, mode=None, request="", now=None):
+        if mode is None:
+            mode = "resend" if explicit_resend(request) else "fresh"
         if not self.config.diary.chat_images_enabled or (mode == "fresh" and not self.config.diary.image_service_enabled):
             return []
         delivered = dict(self.delivered_images(session)) if mode == "resend" else {}
@@ -380,6 +382,7 @@ class LifeImages:
         sent = {r["experience_id"] for r in deliveries}
         resend = mode == "resend"
         if resend:
+            now = now or datetime.now().astimezone()
             offset = 2 if "前天" in request else 1 if "昨天" in request else 0 if "今天" in request else None
             last = {r["experience_id"]: r["at"] for r in deliveries if offset is None or
                     (now.date() - self.engine.time(r["at"]).date()).days == offset}
@@ -432,6 +435,8 @@ class LifeImages:
                 else:
                     properties.pop("experience_id", None)
                 description = "从本轮候选中选一张符合请求的图发送。" if listed else "先查本轮相关的生活经历和已有图片。"
+                if resend:
+                    description += "仅重发本聊天实际收到过的已有原图。"
                 tool = {**tool, "function": {**function, "description": description,
                         "parameters": {**params, "properties": properties, "required": required}}}
             result.append(tool)
@@ -502,6 +507,10 @@ class LifeImages:
         experience_id = event["id"]
         lock = self.send_locks.setdefault(experience_id, asyncio.Lock())
         async with lock:
+            if not framing and mode == "fresh":
+                for receipt in self.delivered_receipts(session, experience_id):
+                    if receipt.get("share_id") and self.engine.time(receipt["at"]) >= now:
+                        return {"status": "已发送", "message_id": receipt["message_id"], "experience_id": experience_id}
             if mode == "resend":
                 streams = await self.ctx.chat.get_all_streams(platform="all_platforms")
                 if not any(s["stream_id"] == session and not (s.get("group_id") or s.get("is_group_session")) for s in streams):

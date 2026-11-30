@@ -31,6 +31,7 @@ class FeatureTools:
         self.require_life()
         session = kwargs["stream_id"]
         request_id, request_text = self.life_images.group_photo_requests.get(session, ("", ""))
+        requested_at = self.now()
         chat = self.chat_context
         incoming = request_text or chat.messages.get(session, "").strip()
         if mode not in {"fresh", "resend"} or action not in {"list", "send"}:
@@ -72,9 +73,12 @@ class FeatureTools:
             return report("未启动", "聊天图片已关闭，没有发图。")
         if not experience_id:
             return report("待澄清", "没有指明要看哪段经历，先问对方想看什么。")
+        self.engine.owned("experience", experience_id, session)
         if mode == "fresh" and not self.config.diary.image_service_enabled:
             return report("未启动", "新图生成服务已关闭，本次没有出图；不能用旧图代替。")
-        if not any(row["id"] == experience_id for row in items):
+        if (session, experience_id) in self.life_images.pending_requests:
+            return report("正在生成，请稍等", FINISH_IMAGE)
+        if mode == "resend" and not any(row["id"] == experience_id for row in items):
             return report("未启动", "未找到与此请求对应的可见经历或可重发原图。先核对对象，不编造现场或报告失败。")
 
         done = asyncio.Event()
@@ -82,7 +86,7 @@ class FeatureTools:
         report("进行中", pending)
         async def deliver():
             try:
-                result = await self.life_images.requested(experience_id, session, self.now(), framing=query[:300], mode=mode, request_id=request_id)
+                result = await self.life_images.requested(experience_id, session, requested_at, framing=query[:300], mode=mode, request_id=request_id)
                 if result.get("status") == "已发送" and result.get("message_id"):
                     state.update(result, instruction=SENT_IMAGE)
                 else:

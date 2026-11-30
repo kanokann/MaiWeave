@@ -41,7 +41,7 @@ async def test_shared_card_auto_space_uses_one_model_call(plugin, monkeypatch):
     assert p.ctx.llm.generate.await_count == 1
 
 
-async def test_framing_card_changes_reuse_and_owner(plugin, monkeypatch):
+async def test_framing_card_creates_new_version_and_checks_owner(plugin, monkeypatch):
     p = plugin
     now, event = setup(p, monkeypatch)
     p.config.diary.image_character_enabled = True
@@ -52,7 +52,7 @@ async def test_framing_card_changes_reuse_and_owner(plugin, monkeypatch):
     job = await p.show_life("send", event["id"], framing="想看看你折纸的样子", stream_id="chat-a")
     await asyncio.gather(*list(p.jobs))
     assert p.store.get("job", job["task_id"])["status"] == "已完成"
-    row = p.store.get("experience_image", event["id"])
+    row = next(p.life_images.delivered_images("chat-a", event["id"]))[1]
     assert row["image_character_visible"] is True
     assert "想看看你折纸的样子" in p.ctx.llm.generate.call_args.args[0]
     assert "本次用户的拍摄要求：想看看你折纸的样子" in prompts[-1]
@@ -60,8 +60,8 @@ async def test_framing_card_changes_reuse_and_owner(plugin, monkeypatch):
     count = p.ctx.llm.generate.await_count
     p.config.diary.image_character_appearance = "新发型"
     await p.show_life("send", event["id"], framing="另一构图", stream_id="chat-a")
-    assert p.store.get("experience_image", event["id"])["image_file"] == row["image_file"]
-    assert p.ctx.llm.generate.await_count == count
+    assert next(p.life_images.delivered_images("chat-a", event["id"]))[1]["image_file"] != row["image_file"]
+    assert p.ctx.llm.generate.await_count == count + 1
     with pytest.raises(ValueError, match="不属于"):
         await p.show_life("send", event["id"], stream_id="other")
     assert "黑色齐肩发" not in str(p.life_images.context("chat-a"))
@@ -340,7 +340,7 @@ async def test_selfie_uses_reference_across_entries(plugin, monkeypatch, entry, 
             await p.living.share_images(now)
             assert p.store.get("share_receipt", receipt["id"])["image_delivery"] == "已发送"
             assert len(p.living.receipts.sent_times("chat-a", now.tzinfo)) == 1
-        row = p.store.get("experience_image", event["id"])
+        row = next(p.life_images.delivered_images("chat-a", event["id"]))[1]
         assert p.ctx.send.image.await_count == 1
         assert p.life_images.context("chat-a")[-1]["experience_id"] == event["id"]
     assert row["image_character_visible"] is selfie
